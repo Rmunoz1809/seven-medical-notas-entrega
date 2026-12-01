@@ -10,10 +10,10 @@ export function vistaDashboard(_, vista) {
 
   // Unidades por estado, separando equipos y accesorios
   const cuenta = () => ({ Equipo: 0, Accesorio: 0 });
-  const uni = { oficina: cuenta(), demostracion: cuenta(), servicio: cuenta(), faltante: cuenta() };
+  const uni = { transito: cuenta(), oficina: cuenta(), demostracion: cuenta(), servicio: cuenta(), faltante: cuenta() };
   for (const it of datos.items) {
     const cat = it.categoria === 'Equipo' ? 'Equipo' : 'Accesorio';
-    for (const k of ['oficina', 'demostracion', 'servicio']) uni[k][cat] += it.stock?.[k] || 0;
+    for (const k of ['transito', 'oficina', 'demostracion', 'servicio']) uni[k][cat] += it.stock?.[k] || 0;
     if (it.faltante?.cantidad) uni.faltante[cat] += it.faltante.cantidad;
   }
   const abiertas = datos.notas.filter(n => ABIERTAS.includes(n.estado))
@@ -23,15 +23,17 @@ export function vistaDashboard(_, vista) {
   const faltantes = datos.items.filter(it => it.faltante?.cantidad);
   const borradores = datos.notas.filter(n => n.estado === 'Borrador');
 
-  const kpi = (clase, etq, c, extra = '') => `<div class="card kpi ${clase}"><div class="etq">${etq}</div>
+  const kpi = (clase, etq, c, extra = '', href = '') => `<${href ? `a href="${href}"` : 'div'} class="card kpi ${clase}"><div class="etq">${etq}</div>
     <div class="valor">${cant(c.Equipo)} <span class="small muted">equipo${c.Equipo === 1 ? '' : 's'}</span></div>
-    <div class="sub">${cant(c.Accesorio)} accesorio${c.Accesorio === 1 ? '' : 's'}${extra}</div></div>`;
+    <div class="sub">${cant(c.Accesorio)} accesorio${c.Accesorio === 1 ? '' : 's'}${extra}</div></${href ? 'a' : 'div'}>`;
+  const nOrdenes = new Set(datos.items.filter(i => (i.stock?.transito || 0) > 0).map(i => i.orden?.id)).size;
   vista.innerHTML = `
     <div class="grid kpis">
       ${kpi('', 'En oficina', uni.oficina)}
       ${kpi('afuera', 'Afuera (demostración)', uni.demostracion, ` · ${abiertas.length} NE abierta${abiertas.length === 1 ? '' : 's'}`)}
       ${kpi('servicio', 'En servicio técnico', uni.servicio)}
       ${kpi('faltante', 'Faltantes por revisar', uni.faltante)}
+      ${kpi('transito', 'En tránsito', uni.transito, ` · ${nOrdenes} orden${nOrdenes === 1 ? '' : 'es'}`, '#/transito')}
     </div>
     ${vencidas.length ? `<div class="aviso aviso-rojo" style="margin-top:16px"><b>${vencidas.length} NE vencida${vencidas.length > 1 ? 's' : ''}</b>: pasó la fecha estimada de retorno.</div>` : ''}
     <div class="card" style="margin-top:16px">

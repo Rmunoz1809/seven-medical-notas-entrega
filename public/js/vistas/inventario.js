@@ -6,6 +6,7 @@ import { $, $$, esc, cant, fecha, fechaHora, hoyISO, chip, abrirModal, toast, co
 const filtro = { categoria: 'Equipo', estado: '', modelo: '', q: '' }; // por defecto se ven los equipos
 
 export function textoUbicacion(it) {
+  if ((it.stock?.transito || 0) > 0 && it.orden) return `Orden ${it.orden.numero}${it.orden.fecha_estimada ? ' · llega ' + fecha(it.orden.fecha_estimada) : ''}`;
   return (it.ne_abiertas || []).map(id => nota(id)?.numero).filter(Boolean).join(', ');
 }
 
@@ -17,7 +18,7 @@ export function vistaInventario(_, vista) {
   const opt = (v, t, actual) => `<option value="${esc(v)}" ${v === actual ? 'selected' : ''}>${esc(t)}</option>`;
   vista.innerHTML = `<div class="card">
     <div class="filtros">
-      <input type="search" id="f-q" placeholder="Buscar serial, modelo o descripción" value="${esc(filtro.q)}">
+      <input type="search" id="f-q" placeholder="Buscar serial, modelo, descripción u orden" value="${esc(filtro.q)}">
       <select id="f-cat">${opt('', 'Todas las categorías', filtro.categoria)}${opt('Equipo', 'Equipos', filtro.categoria)}${opt('Accesorio', 'Accesorios', filtro.categoria)}</select>
       <select id="f-est">${opt('', 'Todos los estados', filtro.estado)}${Object.values(ESTADOS).map(e => opt(e, e, filtro.estado)).join('')}${opt('Faltante', 'Faltante (revisión)', filtro.estado)}</select>
       <select id="f-mod">${opt('', 'Todos los modelos', filtro.modelo)}${modelos.map(m => opt(m, m, filtro.modelo)).join('')}</select>
@@ -32,7 +33,7 @@ export function vistaInventario(_, vista) {
       (!filtro.categoria || it.categoria === filtro.categoria)
       && (!filtro.modelo || it.modelo === filtro.modelo)
       && (!filtro.estado || (filtro.estado === 'Faltante' ? it.faltante?.cantidad : (it.stock?.[claveEstado] || 0) > 0))
-      && (!filtro.q || coincide(`${it.numero_serie} ${it.serie_norm} ${it.marca} ${it.modelo} ${it.descripcion}`, filtro.q)));
+      && (!filtro.q || coincide(`${it.numero_serie} ${it.serie_norm} ${it.marca} ${it.modelo} ${it.descripcion} ${it.orden?.numero || ''}`, filtro.q)));
     $('#inv-filas').innerHTML = lista.map(it => {
       const ubic = textoUbicacion(it);
       const reparto = it.cantidad > 1 ? CLAVES_STOCK.filter(k => it.stock?.[k]).map(k => `${it.stock[k]} ${ESTADOS[k].toLowerCase()}`).join(' · ') : '';
@@ -70,7 +71,7 @@ export function formItem(it, alGuardar) {
     </div>
     <datalist id="dl-marcas">${marcas.map(x => `<option value="${esc(x)}">`).join('')}</datalist>
     <datalist id="dl-modelos">${modelos.map(x => `<option value="${esc(x)}">`).join('')}</datalist>
-    ${it && it.cantidad - (it.stock?.oficina || 0) > 0 ? `<p class="aviso aviso-amarillo small" style="margin:14px 0 0">${it.cantidad - it.stock.oficina} unidad(es) están fuera de oficina; la cantidad no puede bajar de eso.</p>` : ''}`,
+    ${it && !(it.stock?.transito > 0) && it.cantidad - (it.stock?.oficina || 0) > 0 ? `<p class="aviso aviso-amarillo small" style="margin:14px 0 0">${it.cantidad - it.stock.oficina} unidad(es) están fuera de oficina; la cantidad no puede bajar de eso.</p>` : ''}`,
   [
     { texto: 'Cancelar' },
     { texto: 'Guardar', clase: 'btn-primary', accion: async () => {
@@ -112,6 +113,8 @@ export function vistaItem(id, vista) {
   const dato = (e, v) => `<div class="dato"><div class="etq">${e}</div><div class="val">${v || '—'}</div></div>`;
   const abiertas = (it.ne_abiertas || []).map(nota).filter(Boolean);
   vista.innerHTML = `
+    ${it.orden && (it.stock?.transito || 0) > 0 ? `<div class="aviso aviso-azul"><b>En tránsito</b> en la <a href="#/orden/${it.orden.id}">orden ${esc(it.orden.numero)}</a>${it.orden.proveedor ? ` (${esc(it.orden.proveedor)})` : ''}${it.orden.fecha_estimada ? `, llegada estimada ${fecha(it.orden.fecha_estimada)}` : ''}. Cuando llegue, márcalo desde la orden.</div>` : ''}
+    ${it.orden?.llego ? `<div class="aviso aviso-verde">Llegó el ${fecha(it.orden.llego.fecha)} en la <a href="#/orden/${it.orden.id}">orden ${esc(it.orden.numero)}</a>.</div>` : ''}
     ${it.faltante?.cantidad ? `<div class="aviso aviso-rojo"><b>Faltante:</b> ${it.faltante.cantidad} unidad(es) no regresaron en el retiro de ${esc(it.faltante.ne_numero)}, desde ${fecha(it.faltante.desde)}. Si aparece, regístralo en el retiro de <a href="#/ne/${it.faltante.ne_id}">la nota de entrega</a>.</div>` : ''}
     ${it.venta ? `<div class="aviso aviso-verde"><b>Vendido</b> el ${fecha(it.venta.fecha)}${it.venta.cliente ? ` a <b>${esc(it.venta.cliente)}</b>` : ''}${it.venta.con_equipo ? ` junto con <a href="#/item/${it.venta.con_equipo}">${esc(it.venta.con_equipo_texto)}</a>` : ''}${it.venta_accesorios?.length ? `, con: ${esc(it.venta_accesorios.join(', '))}` : ''}.${it.venta.nota ? ` ${esc(it.venta.nota)}` : ''} <span class="muted small">(${esc(it.venta.por)})</span></div>` : ''}
     <div class="card card-cuerpo"><div class="datos">
@@ -131,7 +134,8 @@ export function vistaItem(id, vista) {
   movimientosDe(id).then(movs => {
     const cuerpo = $('#movs');
     if (!cuerpo) return;
-    const enlace = mv => mv.doc_tipo === 'NE' && mv.doc_id ? `<a href="#/ne/${mv.doc_id}">${esc(mv.doc_numero || 'NE')}</a>`
+    const enlace = mv => mv.doc_tipo === 'OC' && mv.doc_id ? `<a href="#/orden/${mv.doc_id}">Orden ${esc(mv.doc_numero)}</a>`
+      : mv.doc_tipo === 'NE' && mv.doc_id ? `<a href="#/ne/${mv.doc_id}">${esc(mv.doc_numero || 'NE')}</a>`
       : mv.doc_numero && !mv.doc_id ? esc(mv.doc_numero)
       : mv.doc_tipo === 'NR' && retiro(mv.doc_id) ? `<a href="#/ne/${retiro(mv.doc_id).ne_id}">${esc(retiro(mv.doc_id).ne_numero)}</a>` : '';
     cuerpo.innerHTML = movs.map(mv => `<tr>

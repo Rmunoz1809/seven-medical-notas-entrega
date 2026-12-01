@@ -9,11 +9,16 @@ import { vistaInventario, vistaItem } from './vistas/inventario.js';
 import { vistaNotas, vistaNE, vistaFormNE } from './vistas/notas.js';
 import { vistaFormNR } from './vistas/retiros.js';
 import { vistaClientes } from './vistas/clientes.js';
+import { vistaTransito, vistaOrden, vistaFormOrden } from './vistas/transito.js';
 
 const RUTAS = [
   [/^dashboard$/, vistaDashboard, 'dashboard'],
   [/^inventario$/, vistaInventario, 'inventario'],
   [/^item\/([\w-]+)$/, vistaItem, 'inventario'],
+  [/^transito$/, vistaTransito, 'transito'],
+  [/^orden\/(nueva)$/, (_, v) => vistaFormOrden(null, v), 'transito'],
+  [/^orden\/([\w-]+)\/editar$/, vistaFormOrden, 'transito'],
+  [/^orden\/([\w-]+)$/, vistaOrden, 'transito'],
   [/^notas$/, vistaNotas, 'notas'],
   [/^ne\/(nueva)$/, (_, v) => vistaFormNE(null, v), 'notas'],
   [/^ne\/([\w-]+)\/editar$/, vistaFormNE, 'notas'],
@@ -42,6 +47,8 @@ function render(forzar = true) {
     if (!forzar && vistaActual?.clave === clave && vistaActual.conForm) return;
     $('#acciones').innerHTML = '';
     const r = fn(m[1], vista) || {};
+    // al cambiar de pantalla el contenido entra con movimiento; los repintados en tiempo real no
+    if (vistaActual?.clave !== clave) { vista.classList.remove('vista-entra'); void vista.offsetWidth; vista.classList.add('vista-entra'); }
     vistaActual = { clave, conForm: !!r.conForm };
     document.title = `${$('#titulo').textContent} · Notas de Entrega`;
     return;

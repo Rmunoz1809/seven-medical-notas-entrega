@@ -35,7 +35,7 @@ export function diasEntre(desde, hasta = hoyISO()) {
 }
 
 const CHIP_ESTADO = {
-  [ESTADOS.oficina]: 'verde', [ESTADOS.demostracion]: 'azul', [ESTADOS.servicio]: 'naranja',
+  [ESTADOS.transito]: 'cielo', [ESTADOS.oficina]: 'verde', [ESTADOS.demostracion]: 'azul', [ESTADOS.servicio]: 'naranja',
   [ESTADOS.vendido]: 'gris', [ESTADOS.baja]: 'gris', Mixto: 'amarillo',
   Borrador: 'gris', Entregada: 'azul', 'Devuelta parcial': 'amarillo', Devuelta: 'verde', Anulada: 'rojo', Emitida: 'verde',
   Abierta: 'azul', Cerrada: 'verde',
@@ -43,17 +43,24 @@ const CHIP_ESTADO = {
 };
 export const chip = (texto, color) => `<span class="chip chip-${color || CHIP_ESTADO[texto] || 'gris'}">${esc(texto)}</span>`;
 
+export const reducido = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 export function toast(msg, tipo = '') {
   const t = document.createElement('div');
   t.className = 'toast ' + tipo;
   t.textContent = msg;
   $('#toasts').appendChild(t);
-  setTimeout(() => t.remove(), tipo === 'error' ? 7000 : 3500);
+  setTimeout(() => {
+    if (reducido()) return t.remove();
+    t.classList.add('sale-toast');
+    t.addEventListener('animationend', () => t.remove(), { once: true });
+  }, tipo === 'error' ? 7000 : 3500);
 }
 
 // Modal genérico. botones: [{texto, clase, accion: async () => bool (true = cerrar)}]
 let alCerrar = null;
+let cierre = null; // animación de salida en curso
 export function abrirModal(titulo, cuerpoHTML, botones = [], { ancho } = {}) {
+  clearTimeout(cierre); $('#modal').classList.remove('cerrando');
   $('#modal-titulo').textContent = titulo;
   $('#modal-cuerpo').innerHTML = cuerpoHTML;
   const pie = $('#modal-pie');
@@ -77,7 +84,14 @@ export function abrirModal(titulo, cuerpoHTML, botones = [], { ancho } = {}) {
   return $('#modal-cuerpo');
 }
 export function cerrarModal() {
-  $('#modal').hidden = true;
+  const m = $('#modal');
+  if (m.hidden) return;
+  if (reducido()) m.hidden = true;
+  else {
+    m.classList.add('cerrando');
+    clearTimeout(cierre);
+    cierre = setTimeout(() => { m.hidden = true; m.classList.remove('cerrando'); }, 200);
+  }
   if (alCerrar) { const f = alCerrar; alCerrar = null; f(); }
 }
 

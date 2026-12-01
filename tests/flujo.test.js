@@ -189,3 +189,59 @@ test('reglas: no se borra nada y los registros deben tener forma válida', async
   const nr = (await getDocs(collection(db, 'notas_retiro'))).docs[0];
   await assert.rejects(setDoc(nr.ref, { persona: 'otro' }, { merge: true }), /PERMISSION_DENIED|permission/i);
 });
+
+test('órdenes en tránsito: crear, editar, llegada parcial y total', async () => {
+  const { id: ordenId } = await f('guardarOrden')({
+    numero: 'PO-118', proveedor: 'Mindray', fecha_pedido: '2026-11-20', fecha_estimada: '2026-12-15',
+    equipos: [
+      { marca: 'Mindray', modelo: 'Consona N8', numero_serie: 'TR-EQ-1', descripcion: 'Equipo de Ultrasonido',
+        accesorios: [{ modelo: 'C5-2s', numero_serie: 'TR-T-1' }, { modelo: 'L12-4s', numero_serie: 'TR-T-2' }] },
+      { marca: 'Mindray', modelo: 'TE7', numero_serie: 'TR-EQ-2', accesorios: [] },
+    ],
+    sueltos: [{ modelo: 'Gel', descripcion: 'Gel conductor', cantidad: 5 }],
+  });
+  const todos = (await getDocs(query(collection(db, 'items'), where('orden.id', '==', ordenId)))).docs.map(d => ({ id: d.id, ...d.data() }));
+  assert.equal(todos.length, 5);
+  assert.ok(todos.every(i => i.estado === 'En tránsito' && i.stock.transito === i.cantidad && i.stock.oficina === 0));
+  const eq1 = todos.find(i => i.numero_serie === 'TR-EQ-1');
+  const t1 = todos.find(i => i.numero_serie === 'TR-T-1');
+  assert.equal(t1.orden.equipo_id, eq1.id);
+  assert.deepEqual(t1.compatibles, ['consona n8']);
+  // serial repetido con el inventario
+  await fallaCon(f('guardarOrden')({ numero: 'PO-119', equipos: [{ modelo: 'X', numero_serie: 'TR-EQ-1' }] }), /Ya existe en el inventario/);
+  // un ítem en tránsito no puede ir en una NE
+  await fallaCon(f('guardarNE')(datosNE([{ item_id: eq1.id, cantidad: 1 }])).then(r => f('emitirNE')({ ne_id: r.id })), /no está en oficina/);
+  // editar: cambiar fecha, quitar el TE7 (pasa a Baja) y agregar un transductor al N8
+  const te7 = todos.find(i => i.numero_serie === 'TR-EQ-2');
+  const gel = todos.find(i => i.modelo === 'Gel');
+  const t2 = todos.find(i => i.numero_serie === 'TR-T-2');
+  await f('guardarOrden')({
+    orden_id: ordenId, numero: 'PO-118', proveedor: 'Mindray', fecha_estimada: '2026-12-20',
+    equipos: [{ id: eq1.id, marca: 'Mindray', modelo: 'Consona N8', numero_serie: 'TR-EQ-1', descripcion: 'Equipo de Ultrasonido',
+      accesorios: [{ id: t1.id, modelo: 'C5-2s', numero_serie: 'TR-T-1' }, { id: t2.id, modelo: 'L12-4s', numero_serie: 'TR-T-2' }, { modelo: 'P4-2s', numero_serie: 'TR-T-3' }] }],
+    sueltos: [{ id: gel.id, modelo: 'Gel', descripcion: 'Gel conductor', cantidad: 6 }],
+    existentes: todos.map(i => i.id),
+  });
+  assert.equal((await item(te7.id)).estado, 'Baja');
+  assert.equal((await item(gel.id)).stock.transito, 6);
+  assert.equal((await item(eq1.id)).orden.fecha_estimada, '2026-12-20');
+  // llegada parcial: solo el equipo y el C5-2s
+  const r = await f('recibirOrden')({ orden_id: ordenId, item_ids: [eq1.id, t1.id], fecha: '2026-12-18' });
+  assert.equal(r.recibidos, 2);
+  const eqLlego = await item(eq1.id);
+  assert.equal(eqLlego.estado, 'En oficina');
+  assert.equal(eqLlego.orden.llego.fecha, '2026-12-18');
+  assert.equal((await item(t2.id)).estado, 'En tránsito');
+  // no se puede quitar de la orden algo que ya llegó
+  await fallaCon(f('guardarOrden')({ orden_id: ordenId, numero: 'PO-118', equipos: [], sueltos: [{ id: gel.id, modelo: 'Gel', descripcion: 'Gel conductor', cantidad: 6 }], existentes: [eq1.id, gel.id] }), /ya llegó/);
+  // editar la cantidad de un ítem en tránsito desde el inventario ajusta lo que está en tránsito
+  await f('guardarItem')({ id: gel.id, categoria: 'Accesorio', modelo: 'Gel', descripcion: 'Gel conductor', cantidad: 4 });
+  assert.equal((await item(gel.id)).stock.transito, 4);
+  // llega el resto
+  const resto = (await getDocs(query(collection(db, 'items'), where('orden.id', '==', ordenId)))).docs
+    .filter(d => d.data().stock.transito > 0).map(d => d.id);
+  await f('recibirOrden')({ orden_id: ordenId, item_ids: resto, fecha: '2026-12-19' });
+  const final = (await getDocs(query(collection(db, 'items'), where('orden.id', '==', ordenId)))).docs.map(d => d.data());
+  assert.ok(final.every(i => !i.stock.transito));
+  await fallaCon(f('recibirOrden')({ orden_id: ordenId, item_ids: resto, fecha: '2026-12-19' }), /ya habían llegado/);
+});

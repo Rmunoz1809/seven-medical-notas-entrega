@@ -123,10 +123,11 @@ export function crearOperaciones(fs, db) {
       if (previo) {
         stock = { ...stockVacio(), ...previo.stock };
         const delta = datos.cantidad - previo.cantidad;
-        if (stock.oficina + delta < 0) {
-          throw fallo(`No puedes bajar la cantidad a ${datos.cantidad}: hay ${previo.cantidad - stock.oficina} unidades fuera de oficina.`);
+        const base = stock.transito > 0 && !stock.oficina ? 'transito' : 'oficina';
+        if (stock[base] + delta < 0) {
+          throw fallo(`No puedes bajar la cantidad a ${datos.cantidad}: hay ${previo.cantidad - stock[base]} unidades fuera de ${base === 'transito' ? 'tránsito' : 'oficina'}.`);
         }
-        stock.oficina += delta;
+        stock[base] += delta;
       } else {
         stock = { ...stockVacio(), oficina: datos.cantidad };
       }
@@ -477,6 +478,137 @@ export function crearOperaciones(fs, db) {
     });
   }
 
+
+  // ------------------------------------------------------------ Órdenes en tránsito
+  // La orden no tiene documento propio: su cabecera va en it.orden de cada ítem (equipos y accesorios),
+  // y los accesorios de un equipo guardan orden.equipo_id. Así no hace falta otra colección ni otras reglas.
+  function cabeceraOrden(d) {
+    const numero = String(d.numero ?? '').trim().slice(0, 60);
+    const err = [];
+    if (!numero) err.push('Escribe el número de orden');
+    for (const k of ['fecha_pedido', 'fecha_estimada']) if (d[k] && !fechaValida(d[k])) err.push('Fecha inválida');
+    if (err.length) throw fallo(err.join('. '));
+    return {
+      numero, proveedor: String(d.proveedor ?? '').trim().slice(0, 120),
+      fecha_pedido: d.fecha_pedido || null, fecha_estimada: d.fecha_estimada || null,
+      notas: String(d.notas ?? '').trim().slice(0, 1000),
+    };
+  }
+
+  // d: { orden_id?, numero, proveedor, fecha_pedido, fecha_estimada, notas,
+  //      equipos: [{ id?, marca, modelo, descripcion, numero_serie, notas, accesorios: [{ id?, modelo, descripcion, numero_serie, cantidad }] }],
+  //      sueltos: [{ id?, ... }], existentes: [ids de la orden al abrir el formulario] }
+  // Al editar: los que traen id se actualizan, los nuevos se crean y los que se quitaron (aún en tránsito) pasan a Baja.
+  async function guardarOrden(d) {
+    const quien = quienEs(d);
+    const cab = cabeceraOrden(d);
+    const ordenId = d.orden_id ? String(d.orden_id) : ref('items').id;
+    const equipos = Array.isArray(d.equipos) ? d.equipos : [];
+    const sueltos = Array.isArray(d.sueltos) ? d.sueltos : [];
+    const filas = [];
+    const err = [];
+    equipos.forEach((e, i) => {
+      const { errores, item } = validarItem({ ...e, categoria: 'Equipo', cantidad: 1 });
+      errores.forEach(x => err.push(`Equipo ${i + 1}: ${x}`));
+      filas.push({ id: e.id || null, item, ref_eq: i, eq: null });
+      (e.accesorios || []).forEach((a, j) => {
+        const { errores: ea, item: ia } = validarItem({ marca: e.marca, descripcion: 'Transductor', ...a, categoria: 'Accesorio', compatibles: [e.modelo] });
+        ea.forEach(x => err.push(`Equipo ${i + 1}, accesorio ${j + 1}: ${x}`));
+        filas.push({ id: a.id || null, item: ia, ref_eq: null, eq: i });
+      });
+    });
+    sueltos.forEach((a, j) => {
+      const { errores, item } = validarItem({ descripcion: 'Accesorio', ...a, categoria: 'Accesorio' });
+      errores.forEach(x => err.push(`Accesorio suelto ${j + 1}: ${x}`));
+      filas.push({ id: a.id || null, item, ref_eq: null, eq: null });
+    });
+    if (!filas.length) err.push('Agrega al menos un equipo o accesorio');
+    const vistos = new Map();
+    for (const f of filas) {
+      if (!f.item.serie_norm) continue;
+      if (vistos.has(f.item.serie_norm)) err.push(`El serial ${f.item.numero_serie} está repetido en la orden`);
+      vistos.set(f.item.serie_norm, true);
+    }
+    if (err.length) throw fallo(err.join('. '));
+
+    return runTransaction(db, async tx => {
+      const existentes = [...new Set([...(d.existentes || []), ...filas.map(f => f.id).filter(Boolean)].map(String))];
+      const previos = existentes.length ? await leerItems(tx, existentes) : {};
+      for (const it of Object.values(previos)) if (it.orden?.id !== ordenId) throw fallo(`${etiquetaItem(it)} no es de esta orden.`);
+      const seriales = await Promise.all(filas.map(f => (f.item.serie_norm ? tx.get(refSerial(f.item.serie_norm)) : null)));
+      // ids: los nuevos se reservan antes para enlazar accesorio → equipo
+      filas.forEach(f => { f.ref = f.id ? ref('items', f.id) : ref('items'); });
+      const idEquipo = i => filas.find(f => f.ref_eq === i)?.ref.id || null;
+      filas.forEach((f, k) => {
+        const s = seriales[k];
+        if (s?.exists() && s.data().item_id !== f.ref.id) throw fallo(`Ya existe en el inventario un ítem con el serial ${f.item.numero_serie}.`);
+      });
+      const quitados = Object.values(previos).filter(it => !filas.some(f => f.id === it.id));
+      // Escrituras
+      filas.forEach((f, k) => {
+        const previo = f.id ? previos[f.id] : null;
+        const orden = { id: ordenId, ...cab, equipo_id: f.eq != null ? idEquipo(f.eq) : null, llego: previo?.orden?.llego || null };
+        if (f.item.serie_norm && !seriales[k]?.exists()) tx.set(refSerial(f.item.serie_norm), { item_id: f.ref.id });
+        if (previo?.serie_norm && previo.serie_norm !== f.item.serie_norm) tx.delete(refSerial(previo.serie_norm));
+        if (previo) {
+          const stock = { ...previo.stock };
+          const delta = f.item.cantidad - previo.cantidad;
+          if (delta && !(stock.transito > 0)) throw fallo(`${etiquetaItem(previo)} ya llegó: cambia su cantidad desde el inventario.`);
+          if (delta) { stock.transito += delta; if (stock.transito < 0) throw fallo(`Cantidad inválida en ${etiquetaItem(previo)}.`); }
+          const cambios = ['marca', 'modelo', 'descripcion', 'numero_serie', 'cantidad', 'notas'].filter(c => String(previo[c] ?? '') !== String(f.item[c] ?? ''));
+          if (f.item.categoria === 'Accesorio' && !f.item.compatibles.length) f.item.compatibles = previo.compatibles || [];
+          tx.set(f.ref, { ...f.item, stock, estado: estadoDe(stock), orden, actualizado_en: serverTimestamp(), actualizado_por: quien }, { merge: true });
+          if (cambios.length) movimiento(tx, { item_id: f.ref.id, tipo: 'Edición', usuario: quien, cantidad: 0, estado_anterior: previo.estado,
+            estado_nuevo: estadoDe(stock), nota: 'Cambió: ' + cambios.join(', '), doc_tipo: 'OC', doc_id: ordenId, doc_numero: cab.numero });
+        } else {
+          const stock = { ...stockVacio(), transito: f.item.cantidad };
+          tx.set(f.ref, { ...f.item, stock, estado: ESTADOS.transito, faltante: null, ne_abiertas: [], orden,
+            creado_en: serverTimestamp(), creado_por: quien, actualizado_en: serverTimestamp(), actualizado_por: quien });
+          movimiento(tx, { item_id: f.ref.id, tipo: 'Orden en tránsito', usuario: quien, cantidad: f.item.cantidad, estado_anterior: null,
+            estado_nuevo: ESTADOS.transito, doc_tipo: 'OC', doc_id: ordenId, doc_numero: cab.numero });
+        }
+      });
+      for (const it of quitados) {
+        if (!(it.stock.transito > 0)) throw fallo(`${etiquetaItem(it)} ya llegó y no se puede quitar de la orden.`);
+        const antes = it.estado;
+        moverStock(it, 'transito', 'baja', it.stock.transito);
+        it.orden = { ...it.orden, quitado: true };
+        escribirItem(tx, it, quien);
+        movimiento(tx, { item_id: it.id, tipo: 'Quitado de la orden', usuario: quien, cantidad: it.cantidad, estado_anterior: antes,
+          estado_nuevo: it.estado, doc_tipo: 'OC', doc_id: ordenId, doc_numero: cab.numero });
+      }
+      return { id: ordenId };
+    });
+  }
+
+  // d: { orden_id, item_ids: [ítems que llegaron], fecha }. Pasan de En tránsito a En oficina.
+  async function recibirOrden(d) {
+    const quien = quienEs(d);
+    const ordenId = String(d.orden_id || '');
+    const ids = Array.isArray(d.item_ids) ? d.item_ids.map(String) : [];
+    const fecha = d.fecha || null;
+    if (!ordenId) throw fallo('Falta la orden.');
+    if (!ids.length) throw fallo('Marca al menos un ítem que llegó.');
+    if (!fechaValida(fecha)) throw fallo('Fecha de llegada inválida.');
+    return runTransaction(db, async tx => {
+      const items = await leerItems(tx, ids);
+      let n = 0;
+      for (const it of Object.values(items)) {
+        if (it.orden?.id !== ordenId) throw fallo(`${etiquetaItem(it)} no es de esta orden.`);
+        if (!(it.stock.transito > 0)) continue;
+        const cuantos = it.stock.transito;
+        moverStock(it, 'transito', 'oficina', cuantos);
+        it.orden = { ...it.orden, llego: { fecha, por: quien } };
+        escribirItem(tx, it, quien);
+        movimiento(tx, { item_id: it.id, tipo: 'Llegada', usuario: quien, cantidad: cuantos, estado_anterior: ESTADOS.transito,
+          estado_nuevo: it.estado, doc_tipo: 'OC', doc_id: ordenId, doc_numero: it.orden.numero, nota: `Llegó el ${fecha}` });
+        n++;
+      }
+      if (!n) throw fallo('Esos ítems ya habían llegado.');
+      return { recibidos: n };
+    });
+  }
+
   // ------------------------------------------------------------ PDF firmado de la Nota de Entrega
   // Se guarda en Firestore en trozos (cada documento < 1 MB), igual que en Seven Medical ST.
   async function subirFirmaNE(d) {
@@ -505,5 +637,5 @@ export function crearOperaciones(fs, db) {
     return { ok: true };
   }
 
-  return { guardarItem, importarItems, guardarNE, emitirNE, emitirNR, anularNE, marcarVendido, subirFirmaNE };
+  return { guardarItem, importarItems, guardarNE, emitirNE, emitirNR, anularNE, marcarVendido, subirFirmaNE, guardarOrden, recibirOrden };
 }
